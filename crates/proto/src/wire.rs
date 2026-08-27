@@ -24,6 +24,9 @@ pub const FEATURES: &[&str] = &[
     "input-seq",
     "chat-actions",
     "chat-status",
+    "chat-queue",
+    "interface",
+    "interrupt",
 ];
 
 /// Base64 (standard alphabet, padded) serde adapter for binary payloads.
@@ -65,9 +68,21 @@ pub struct SessionInfo {
     pub rows: u16,
     pub cols: u16,
     pub status: SessionStatus,
-    /// Whether a chat view is available (harness has a chat mirror).
+    /// Whether a chat view is available on this session (the harness has a
+    /// chat mirror AND the session was spawned with an interface that uses
+    /// it).
     #[serde(default)]
     pub chat: bool,
+    /// Which interface this session presents: the harness capability
+    /// (`chat`) says what is *possible*, this says what was *chosen* at
+    /// spawn. Clients render exactly this: "terminal" and "chat" show one
+    /// view with no toggle, "hybrid" shows both behind the toggle.
+    #[serde(default = "default_interface")]
+    pub interface: String,
+}
+
+fn default_interface() -> String {
+    "terminal".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -92,6 +107,12 @@ pub struct SpawnRequest {
     pub env: Option<String>,
     /// Shorthand: container environment with this image (auto runtime).
     pub image: Option<String>,
+    /// Interface to spawn with: "terminal" | "chat" | "hybrid". Omitted
+    /// means the harness's best: hybrid when it has a chat mirror,
+    /// terminal otherwise. Asking for chat/hybrid without a mirror is an
+    /// error, not a silent downgrade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
     pub rows: u16,
     pub cols: u16,
 }
@@ -149,6 +170,10 @@ pub enum Request {
         rows: u16,
         cols: u16,
     },
+    /// Stop what the harness is doing without killing the session — the
+    /// daemon types whatever its descriptor declares as the interrupt
+    /// (feature `interrupt`). Only valid after `Attach`.
+    Interrupt,
     Detach,
     /// Per-session pipeline statistics (docs/PROFILING.md).
     Stats {
@@ -206,11 +231,16 @@ pub enum Response {
     ChatItem {
         item: ChatItem,
     },
-    /// Busy-state transition; only in `chat` attach mode. Derived from PTY
-    /// output activity — fires before any transcript write, so "working"
-    /// shows from the moment the agent starts streaming.
+    /// Busy-state transition; only in `chat` attach mode. Read from the
+    /// harness's own on-screen working indicator (or PTY output activity
+    /// where it declares none), so it leads the transcript.
     ChatStatus {
         working: bool,
+        /// Messages the harness has queued and not yet taken up — read
+        /// from its own queue, so a client can say "queued" about a
+        /// message rather than inferring it from how busy things look.
+        #[serde(default)]
+        queued: u32,
     },
     /// Reply to `Stats`: counters and histograms, shape documented in
     /// docs/PROFILING.md. Schemaless on purpose — additive by nature.
@@ -242,6 +272,10 @@ pub struct TemplateInfo {
     pub environment: String,
     /// Harness summary, e.g. "claude" or "use:claude-profile".
     pub command: String,
+    /// Whether this template's harness has a chat mirror — i.e. whether
+    /// `chat` and `hybrid` are offerable interfaces for a spawn from it.
+    #[serde(default)]
+    pub chat: bool,
 }
 
 /// A selectable environment. "host" is always present.
@@ -282,7 +316,11 @@ pub struct ChatItem {
     /// "search" | "subagent" | "web" | "other".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
-    /// Short human line for the action ("Edit src/main.rs").
+    /// What the action does, one word ("Run", "Edit", "Agent"). Rendered
+    /// as the chip's label, distinct from the subject in `title`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verb: Option<String>,
+    /// The action's subject, with no verb in it ("src/main.rs").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// The action's primary object: file path, command, url, agent type.

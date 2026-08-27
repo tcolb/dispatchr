@@ -56,9 +56,13 @@ export interface SessionInfo {
   rows: number;
   cols: number;
   status: SessionStatus;
-  /** Chat view available (hybrid session). */
+  /** Chat attach available on this session. */
   chat?: boolean;
+  /** What to present: "terminal" | "chat" | "hybrid" (both, toggleable). */
+  interface?: SessionInterface;
 }
+
+export type SessionInterface = "terminal" | "chat" | "hybrid";
 
 /** One entry in a session's chat view. */
 export interface ChatItem {
@@ -73,7 +77,9 @@ export interface ChatItem {
   /** Semantic action class: command | file_edit | file_read | search |
    * subagent | web | other. */
   category?: string;
-  /** Short human line for the action ("Edit src/main.rs"). */
+  /** What the action does, one word: "Run", "Edit", "Agent". */
+  verb?: string;
+  /** The action's subject, with no verb in it ("src/main.rs"). */
   title?: string;
   /** The action's primary object: file path, command, url, agent type. */
   target?: string;
@@ -95,6 +101,9 @@ export interface SpawnRequest {
   cwd: string | null;
   env: string | null;
   image: string | null;
+  /** Omit (or null) for the harness default: hybrid when it has a chat
+   * mirror, terminal otherwise. */
+  interface?: SessionInterface | null;
   rows: number;
   cols: number;
 }
@@ -106,6 +115,8 @@ export interface TemplateInfo {
   params: TemplateParam[];
   environment: string;
   command: string;
+  /** Harness has a chat mirror: "chat" and "hybrid" are offerable. */
+  chat?: boolean;
 }
 
 /** A selectable environment — the overridable second spawn dimension. */
@@ -136,6 +147,7 @@ export type Request =
   | { type: "watch" }
   | { type: "input"; data: string; seq?: number } // base64
   | { type: "resize"; rows: number; cols: number }
+  | { type: "interrupt" }
   | { type: "detach" }
   | { type: "stats"; session: string }
   | { type: "templates"; cwd?: string }
@@ -155,7 +167,7 @@ export type Response =
   | { type: "environments"; environments: EnvironmentInfo[] }
   | { type: "chat_snapshot"; items: ChatItem[] }
   | { type: "chat_item"; item: ChatItem }
-  | { type: "chat_status"; working: boolean }
+  | { type: "chat_status"; working: boolean; queued?: number }
   | { type: "exited"; code: number | null };
 
 // Base64 helpers, dependency-free (Hermes has atob/btoa, but UTF-8 needs

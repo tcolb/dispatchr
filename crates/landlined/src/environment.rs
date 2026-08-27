@@ -37,6 +37,28 @@ pub trait Environment: Send + Sync {
     fn cleanup(&self) {}
 }
 
+/// Agent-session markers that must never reach a spawned session.
+///
+/// The daemon is often launched from inside an agent session, and harnesses
+/// use these variables to detect that they are nested — a nested harness
+/// disables features the chat mirror depends on (transcript saving), or
+/// self-identifies as a child of a session that has nothing to do with this
+/// one. A landline session is always a fresh top-level agent, so the
+/// inherited markers are stripped before launch (docs/DESIGN.md § Session
+/// interfaces: "spawn-time env sanitation is mandatory").
+pub const SCRUBBED_ENV: &[&str] = &[
+    "AI_AGENT",
+    "CLAUDECODE",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_EFFORT",
+    "CLAUDE_PID",
+];
+
 fn open_pty(spec: &LaunchSpec, cmd: CommandBuilder) -> Result<Launched> {
     let pty = native_pty_system()
         .openpty(PtySize {
@@ -63,6 +85,11 @@ impl Environment for HostEnvironment {
         cmd.args(&spec.cmd[1..]);
         cmd.cwd(&spec.cwd);
         cmd.env("TERM", "xterm-256color");
+        // Scrub before the spec's own vars: an explicit template value is a
+        // deliberate choice and outranks sanitation.
+        for key in SCRUBBED_ENV {
+            cmd.env_remove(key);
+        }
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
@@ -143,6 +170,11 @@ impl Environment for ContainerEnvironment {
         cmd.args(&argv[1..]);
         cmd.cwd(&spec.cwd);
         cmd.env("TERM", "xterm-256color");
+        // The container's own environment is only what `-e` passes, so the
+        // scrub here just keeps the runtime CLI itself clean.
+        for key in SCRUBBED_ENV {
+            cmd.env_remove(key);
+        }
         open_pty(spec, cmd)
     }
 

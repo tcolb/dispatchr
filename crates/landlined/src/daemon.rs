@@ -310,7 +310,10 @@ pub async fn serve_client(mut client: Client, registry: Arc<Registry>) -> Result
                     tokio::task::spawn_blocking(move || list_environments_response(cwd)).await?;
                 client.send(&resp).await?;
             }
-            Request::Input { .. } | Request::Resize { .. } | Request::Detach => {
+            Request::Input { .. }
+            | Request::Resize { .. }
+            | Request::Interrupt
+            | Request::Detach => {
                 client
                     .send(&Response::Error {
                         message: "not attached".into(),
@@ -365,6 +368,7 @@ fn list_templates_response(cwd: Option<String>) -> Response {
                 params,
                 environment,
                 command,
+                chat: t.chat.is_some(),
             }
         })
         .collect();
@@ -410,6 +414,23 @@ fn do_spawn(registry: &Arc<Registry>, req: &SpawnRequest) -> Response {
             };
         }
     };
+    let offered = resolved
+        .chat
+        .as_deref()
+        .and_then(crate::harness::find)
+        .map(|spec| spec.interfaces)
+        .unwrap_or_else(|| vec!["terminal".to_string()]);
+    let interface = match resolve_interface(req.interface.as_deref(), &offered) {
+        Ok(i) => i,
+        Err(message) => return Response::Error { message },
+    };
+    // A terminal-interface spawn skips the mirror entirely: no tailer
+    // thread, and chat attaches are refused rather than answered with an
+    // empty log.
+    let chat_format = match interface.as_str() {
+        "terminal" => None,
+        _ => resolved.chat.clone(),
+    };
     let info = SessionInfo {
         id: id.clone(),
         name: resolved.name.clone().unwrap_or_else(|| id.clone()),
@@ -419,7 +440,8 @@ fn do_spawn(registry: &Arc<Registry>, req: &SpawnRequest) -> Response {
         rows: req.rows,
         cols: req.cols,
         status: SessionStatus::Running,
-        chat: resolved.chat.is_some(),
+        chat: chat_format.is_some(),
+        interface,
     };
     let spec = LaunchSpec {
         cmd: resolved.final_cmd,
@@ -428,7 +450,7 @@ fn do_spawn(registry: &Arc<Registry>, req: &SpawnRequest) -> Response {
         rows: req.rows,
         cols: req.cols,
     };
-    match Session::spawn(environment, info.clone(), &spec, resolved.chat.clone()) {
+    match Session::spawn(environment, info.clone(), &spec, chat_format) {
         Ok(session) => {
             registry.insert(session.clone());
             registry.emit(SessionEventKind::Created, info.clone());
@@ -439,6 +461,24 @@ fn do_spawn(registry: &Arc<Registry>, req: &SpawnRequest) -> Response {
             message: format!("spawn failed: {e:#}"),
         },
     }
+}
+
+/// The requested interface, checked against what the harness declares it
+/// offers. Terminal is the default and the floor: every harness has one.
+fn resolve_interface(requested: Option<&str>, offered: &[String]) -> Result<String, String> {
+    let want = requested.unwrap_or("terminal");
+    if !matches!(want, "terminal" | "chat" | "hybrid") {
+        return Err(format!(
+            "spawn failed: unknown interface '{want}' (terminal | chat | hybrid)"
+        ));
+    }
+    if offered.iter().any(|i| i == want) {
+        return Ok(want.to_string());
+    }
+    Err(format!(
+        "spawn failed: this harness does not offer the '{want}' interface (offers: {})",
+        offered.join(", ")
+    ))
 }
 
 /// Emit the global exited event (and hook) when a session's child ends.
@@ -526,6 +566,31 @@ async fn attached_input(
         Ok(Request::Resize { rows, cols }) => {
             let _ = session.ctl_tx.send(Ctl::Resize { rows, cols });
         }
+        Ok(Request::Interrupt) => {
+            // Harness-declared, because "stop" is a key the harness owns —
+            // the client should not have to know which one.
+            match session.interrupt_keys.as_deref() {
+                // Only while it is actually working: the stop key means
+                // something else entirely to an idle TUI (Esc opens the
+                // harness's own menus), so a stale button must not be able
+                // to reach in and wedge the session.
+                Some(_) if !session.working() => {}
+                Some(keys) => {
+                    let _ = session.input_tx.send((
+                        keys.as_bytes().to_vec(),
+                        None,
+                        std::time::Instant::now(),
+                    ));
+                }
+                None => {
+                    client
+                        .send(&Response::Error {
+                            message: "this harness declares no interrupt".into(),
+                        })
+                        .await?;
+                }
+            }
+        }
         Ok(Request::Detach) => return Ok(false),
         Ok(_) => {
             client
@@ -569,18 +634,20 @@ async fn attached_chat(mut client: Client, session: &Arc<Session>) -> Result<()>
         client.send(&Response::Exited { code }).await?;
         return Ok(());
     }
-    // Busy heuristic: a TUI agent repaints continuously while working, so
-    // recent PTY output ≈ working. Sent on transitions only.
-    let mut status_tick = tokio::time::interval(std::time::Duration::from_millis(500));
-    let mut last_working: Option<bool> = None;
+    // Working state, read from the harness's own on-screen indicator (or
+    // PTY activity where it declares none). Sent on transitions only.
+    let mut status_tick = tokio::time::interval(std::time::Duration::from_millis(200));
+    let mut last_status: Option<(bool, u32)> = None;
     loop {
         tokio::select! {
             _ = status_tick.tick() => {
-                let working = session
-                    .output_active_within(std::time::Duration::from_millis(1500));
-                if last_working != Some(working) {
-                    last_working = Some(working);
-                    client.send(&Response::ChatStatus { working }).await?;
+                let working = session.working();
+                let queued = session
+                    .queued_messages
+                    .load(std::sync::atomic::Ordering::Relaxed) as u32;
+                if last_status != Some((working, queued)) {
+                    last_status = Some((working, queued));
+                    client.send(&Response::ChatStatus { working, queued }).await?;
                 }
             }
             ev = chat.recv() => match ev {
@@ -723,5 +790,36 @@ async fn attached_bytes(mut client: Client, session: &Arc<Session>) -> Result<()
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_interface;
+
+    fn offers(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn interface_defaults_to_terminal() {
+        assert_eq!(
+            resolve_interface(None, &offers(&["terminal", "chat"])).unwrap(),
+            "terminal"
+        );
+        assert_eq!(
+            resolve_interface(None, &offers(&["terminal"])).unwrap(),
+            "terminal"
+        );
+    }
+
+    #[test]
+    fn interface_choice_is_checked_against_what_is_offered() {
+        let both = offers(&["terminal", "chat"]);
+        assert_eq!(resolve_interface(Some("chat"), &both).unwrap(), "chat");
+        assert!(resolve_interface(Some("chat"), &offers(&["terminal"])).is_err());
+        // Hybrid is not offered by any harness right now.
+        assert!(resolve_interface(Some("hybrid"), &both).is_err());
+        assert!(resolve_interface(Some("telepathy"), &both).is_err());
     }
 }

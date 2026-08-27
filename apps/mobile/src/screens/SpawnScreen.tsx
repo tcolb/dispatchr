@@ -15,9 +15,17 @@ import {
 } from "react-native";
 import type { RootStackParams } from "../../App";
 import { ConnectionConfig, ControlConn } from "../client";
-import { SwiftUI } from "../native-ui";
-import { EnvironmentInfo, TemplateInfo } from "../proto";
+import { SwiftUI, SwiftUIModifiers } from "../native-ui";
+import { EnvironmentInfo, SessionInterface, TemplateInfo } from "../proto";
 import { useEnvironments, useTemplates } from "../sessions";
+
+/** Interface choice offered at spawn. A session is one thing or the other:
+ * running one harness as two live views costs a mirror to maintain, and
+ * that is not a bargain worth making by default. */
+const INTERFACES: { value: SessionInterface; label: string; hint: string }[] = [
+  { value: "terminal", label: "Terminal", hint: "the agent's real TUI" },
+  { value: "chat", label: "Chat", hint: "a message view of the session" },
+];
 
 type Props = NativeStackScreenProps<RootStackParams, "Spawn"> & {
   cfg: ConnectionConfig;
@@ -37,6 +45,7 @@ async function doSpawn(
   template: string | null,
   params: Record<string, string>,
   env: string | null,
+  iface: SessionInterface | null,
   adv: Advanced,
 ) {
   const cmd = adv.command.trim() === "" ? null : adv.command.trim().split(/\s+/);
@@ -56,6 +65,7 @@ async function doSpawn(
       cwd: adv.cwd.trim() || null,
       env,
       image: adv.image.trim() || null,
+      interface: iface,
       rows: 24,
       cols: 80,
     });
@@ -70,16 +80,19 @@ export function SpawnScreen(props: Props) {
 
 function NativeSpawn({ navigation, cfg, onSpawned }: Props) {
   const ui = SwiftUI!;
+  const mods = SwiftUIModifiers;
   const templates = useTemplates(cfg);
   const environments = useEnvironments(cfg);
   const [selected, setSelected] = useState<TemplateInfo | null>(null);
   /** null = the template's own environment (agent × environment: the
    * second dimension is overridable, defaulted from the agent). */
   const [envOverride, setEnvOverride] = useState<string | null>(null);
+  const [iface, setIface] = useState<SessionInterface>("terminal");
   const params = useRef<Record<string, string>>({});
   const adv = useRef<Advanced>({ command: "", name: "", image: "", cwd: "" });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const chatCapable = selected?.chat === true;
 
   // Agent-first: preselect the first template as soon as the list loads.
   useEffect(() => {
@@ -103,6 +116,9 @@ function NativeSpawn({ navigation, cfg, onSpawned }: Props) {
         selected?.name ?? null,
         params.current,
         envOverride,
+        // A terminal-only agent has no choice to send; let the daemon
+        // decide rather than asserting an interface it cannot honor.
+        chatCapable ? iface : null,
         adv.current,
       );
       if (onSpawned) onSpawned(info);
@@ -156,6 +172,36 @@ function NativeSpawn({ navigation, cfg, onSpawned }: Props) {
                 onTextChange={(t) => (params.current[p.name] = t)}
               />
             ))}
+          </ui.Section>
+        )}
+        {chatCapable && (
+          <ui.Section title="Interface">
+            {mods !== null ? (
+              <ui.Picker
+                selection={iface}
+                onSelectionChange={(v) => setIface(v as SessionInterface)}
+                modifiers={[mods.pickerStyle("segmented")]}
+              >
+                {INTERFACES.map((i) => (
+                  <ui.Text key={i.value} modifiers={[mods.tag(i.value)]}>
+                    {i.label}
+                  </ui.Text>
+                ))}
+              </ui.Picker>
+            ) : (
+              INTERFACES.map((i) => (
+                <ui.Button key={i.value} onPress={() => setIface(i.value)}>
+                  <ui.HStack spacing={10}>
+                    <ui.Image
+                      systemName={iface === i.value ? "checkmark.circle.fill" : "circle"}
+                    />
+                    <ui.Text>{i.label}</ui.Text>
+                    <ui.Spacer />
+                  </ui.HStack>
+                </ui.Button>
+              ))
+            )}
+            <ui.Text>{INTERFACES.find((i) => i.value === iface)?.hint ?? ""}</ui.Text>
           </ui.Section>
         )}
         <ui.Section title="Environment">
@@ -223,10 +269,12 @@ function LegacySpawn({ navigation, cfg, onSpawned }: Props) {
   const environments = useEnvironments(cfg);
   const [selected, setSelected] = useState<TemplateInfo | null>(null);
   const [envOverride, setEnvOverride] = useState<string | null>(null);
+  const [iface, setIface] = useState<SessionInterface>("terminal");
   const [params, setParams] = useState<Record<string, string>>({});
   const [adv, setAdv] = useState<Advanced>({ command: "", name: "", image: "", cwd: "" });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const chatCapable = selected?.chat === true;
 
   useEffect(() => {
     if (selected === null && (templates.data?.length ?? 0) > 0) {
@@ -238,7 +286,14 @@ function LegacySpawn({ navigation, cfg, onSpawned }: Props) {
     setBusy(true);
     setError("");
     try {
-      const info = await doSpawn(cfg, selected?.name ?? null, params, envOverride, adv);
+      const info = await doSpawn(
+        cfg,
+        selected?.name ?? null,
+        params,
+        envOverride,
+        chatCapable ? iface : null,
+        adv,
+      );
       if (onSpawned) onSpawned(info);
       else navigation.replace("Terminal", { session: info.id, chat: info.chat === true });
     } catch (e: any) {
@@ -281,6 +336,22 @@ function LegacySpawn({ navigation, cfg, onSpawned }: Props) {
           />
         </View>
       ))}
+      {chatCapable && (
+        <>
+          <Text style={styles.label}>interface</Text>
+          <View style={styles.chips}>
+            {INTERFACES.map((i) => (
+              <Pressable
+                key={i.value}
+                style={[styles.chip, iface === i.value && styles.chipActive]}
+                onPress={() => setIface(i.value)}
+              >
+                <Text style={styles.chipText}>{i.label.toLowerCase()}</Text>
+              </Pressable>
+            ))}
+          </View>
+        </>
+      )}
       <Text style={styles.label}>environment</Text>
       <View style={styles.chips}>
         <Pressable

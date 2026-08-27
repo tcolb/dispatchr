@@ -13,7 +13,7 @@
 //! clients by construction.
 
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -66,6 +66,7 @@ pub struct NewChatItem {
     pub text: String,
     pub tool: Option<String>,
     pub category: Option<String>,
+    pub verb: Option<String>,
     pub title: Option<String>,
     pub target: Option<String>,
     pub call_id: Option<String>,
@@ -101,13 +102,34 @@ pub struct Session {
     pub chat_events: broadcast::Sender<ChatEvent>,
     pub chat_enabled: bool,
     chat_next_id: AtomicU64,
-    /// µs-since-spawn of the last PTY output byte: the busy heuristic for
-    /// chat_status (a TUI agent repaints continuously while working).
+    /// µs-since-spawn of the last PTY output byte: the fallback busy
+    /// heuristic for harnesses that declare no working indicator.
     pub last_output_us: AtomicU64,
+    /// The harness's working indicator as it appears on its own TUI
+    /// (harness descriptor `[busy] screen`), if it declares one.
+    pub busy_screen: Option<String>,
+    /// Whether that indicator is on screen right now (VT thread owns it).
+    pub busy_visible: AtomicBool,
+    /// Messages the harness has queued and not yet taken up (chat tailer
+    /// owns it; read from the harness's own queue log).
+    pub queued_messages: AtomicU64,
+    /// What to type to stop the current turn (harness descriptor).
+    pub interrupt_keys: Option<String>,
 }
 
 impl Session {
-    /// PTY output within the last `window`: the busy heuristic.
+    /// Is the harness working? Reading its own on-screen indicator when it
+    /// declares one — that appears exactly at turn start and disappears at
+    /// turn end. Output activity is the fallback, and a poor one: it fires
+    /// on the echo of the user's own typing and lingers past the answer.
+    pub fn working(&self) -> bool {
+        if self.busy_screen.is_some() {
+            return self.busy_visible.load(Relaxed);
+        }
+        self.output_active_within(Duration::from_millis(1500))
+    }
+
+    /// PTY output within the last `window`: the fallback busy heuristic.
     pub fn output_active_within(&self, window: Duration) -> bool {
         let last = self.last_output_us.load(Relaxed);
         last != 0 && self.started.elapsed().as_micros() as u64 - last < window.as_micros() as u64
@@ -122,6 +144,7 @@ impl Session {
             text: new.text,
             tool: new.tool,
             category: new.category,
+            verb: new.verb,
             title: new.title,
             target: new.target,
             call_id: new.call_id,
@@ -176,6 +199,16 @@ impl Session {
             chat_enabled: chat_format.is_some(),
             chat_next_id: AtomicU64::new(0),
             last_output_us: AtomicU64::new(0),
+            busy_screen: chat_format
+                .as_deref()
+                .and_then(crate::harness::find)
+                .and_then(|spec| spec.busy.map(|b| b.screen)),
+            busy_visible: AtomicBool::new(false),
+            queued_messages: AtomicU64::new(0),
+            interrupt_keys: chat_format
+                .as_deref()
+                .and_then(crate::harness::find)
+                .and_then(|spec| spec.interrupt.map(|i| i.keys)),
         });
 
         // Chat tailer: follow the harness's live session file (hybrid
@@ -295,6 +328,21 @@ fn vt_loop(
 ) {
     let mut pending = false; // wrote bytes since last diff?
     let mut last_emit = std::time::Instant::now() - FRAME_INTERVAL;
+    // Harness working indicator: re-read off the grid at most this often —
+    // a full-screen text scan is cheap but not free, and the indicator only
+    // has to be right within a frame or two of the transition.
+    const BUSY_SCAN_INTERVAL: Duration = Duration::from_millis(150);
+    let mut last_busy_scan = std::time::Instant::now() - BUSY_SCAN_INTERVAL;
+    let scan_busy = |screen: &mut dyn Screen, last: &mut std::time::Instant| {
+        let Some(needle) = session.busy_screen.as_deref() else {
+            return;
+        };
+        if last.elapsed() < BUSY_SCAN_INTERVAL {
+            return;
+        }
+        *last = std::time::Instant::now();
+        session.busy_visible.store(screen.contains(needle), Relaxed);
+    };
     // Stamp the highest PTY-written input seq onto outgoing frames so
     // clients can correlate input→effect on their own clock.
     let stamp_ack = |frame: &mut Frame| {
@@ -354,6 +402,7 @@ fn vt_loop(
                         screen.write(&more);
                     }
                     session.stats.vt_write.record_duration(t.elapsed());
+                    scan_busy(screen, &mut last_busy_scan);
                     if last_emit.elapsed() >= FRAME_INTERVAL {
                         emit_now!(frames_immediate);
                     } else {
@@ -396,6 +445,7 @@ fn vt_loop(
                     // ends here, but attach must keep working postmortem.
                     *session.final_frame.lock().unwrap() = Some(screen.snapshot());
                     *session.final_vt.lock().unwrap() = Some(screen.vt_dump());
+                    session.busy_visible.store(false, Relaxed);
                     session.info.lock().unwrap().status = SessionStatus::Exited { code };
                     session.environment.cleanup();
                     let _ = session.events.send(Event::Exited { code });
@@ -407,6 +457,7 @@ fn vt_loop(
                 if pending {
                     emit_now!(frames_coalesced);
                 }
+                scan_busy(screen, &mut last_busy_scan);
             },
         }
     }

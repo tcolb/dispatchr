@@ -25,6 +25,10 @@ pub trait Screen {
     /// styles, cursor, modes) as a VT escape stream: replaying it into a
     /// fresh emulator reproduces the screen. Powers `bytes`-mode attach.
     fn vt_dump(&mut self) -> Vec<u8>;
+    /// Whether any row of the visible screen contains `needle`. Reads the
+    /// grid without touching dirty state, so it never perturbs framing.
+    /// Backs the harness "busy" signal (docs/DESIGN.md § Harness adapters).
+    fn contains(&mut self, needle: &str) -> bool;
 }
 
 pub struct GhosttyScreen {
@@ -216,6 +220,35 @@ impl Screen for GhosttyScreen {
                 Vec::new()
             }
         }
+    }
+
+    fn contains(&mut self, needle: &str) -> bool {
+        let Ok(snap) = self.state.update(&self.term) else {
+            return false;
+        };
+        let Ok(mut rows) = self.rows_iter.update(&snap) else {
+            return false;
+        };
+        let mut line = String::new();
+        let mut grapheme = String::new();
+        while let Some(row) = rows.next() {
+            line.clear();
+            if let Ok(mut cs) = self.cells_iter.update(row) {
+                while let Some(cell) = cs.next() {
+                    grapheme.clear();
+                    let _ = cell.graphemes_utf8(&mut grapheme);
+                    if grapheme.is_empty() {
+                        line.push(' ');
+                    } else {
+                        line.push_str(&grapheme);
+                    }
+                }
+            }
+            if line.contains(needle) {
+                return true;
+            }
+        }
+        false
     }
 
     fn diff(&mut self) -> Option<Frame> {

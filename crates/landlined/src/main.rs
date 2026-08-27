@@ -2,8 +2,8 @@ mod attach;
 mod chat;
 mod config;
 mod daemon;
-mod harness;
 mod environment;
+mod harness;
 mod paths;
 mod screen;
 mod session;
@@ -63,6 +63,10 @@ enum Command {
         /// Shorthand: per-session container with this image.
         #[arg(long)]
         image: Option<String>,
+        /// Interface to present: terminal, chat, or hybrid (both). Default
+        /// is hybrid for harnesses with a chat mirror, terminal otherwise.
+        #[arg(long, value_name = "KIND")]
+        interface: Option<String>,
         /// Inline command; must follow `--` so it never swallows TEMPLATE.
         #[arg(last = true)]
         cmd: Vec<String>,
@@ -106,6 +110,7 @@ fn main() -> Result<()> {
             cwd,
             env,
             image,
+            interface,
             cmd,
         } => {
             let mut parsed = std::collections::HashMap::new();
@@ -129,6 +134,7 @@ fn main() -> Result<()> {
                 cwd,
                 env,
                 image,
+                interface,
                 rows,
                 cols,
             };
@@ -153,13 +159,14 @@ fn main() -> Result<()> {
                             }
                         };
                         println!(
-                            "{}\t{}\t{}\t{}\t{}x{}\t{}",
+                            "{}\t{}\t{}\t{}\t{}x{}\t{}\t{}",
                             s.id,
                             s.name,
                             status,
                             s.environment,
                             s.cols,
                             s.rows,
+                            s.interface,
                             s.cmd.join(" ")
                         );
                     }

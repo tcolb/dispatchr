@@ -9,12 +9,23 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { ConnectionConfig } from "../client";
 import { DrawerRevealFx } from "../components/DrawerScrim";
 import { GlassPillButton, IconButton } from "../components/IconButton";
-import { SessionInfo } from "../proto";
+import { SessionInfo, SessionInterface } from "../proto";
 import { killSession, useSessions } from "../sessions";
 
 export interface SessionSelection {
   id: string;
   chat: boolean;
+  /** What this session presents; "hybrid" is the only one with a toggle. */
+  interface: SessionInterface;
+}
+
+/** Interface of a session, tolerating daemons older than the field. */
+export function sessionInterface(info: SessionInfo): SessionInterface {
+  return info.interface ?? (info.chat === true ? "chat" : "terminal");
+}
+
+export function selectionOf(info: SessionInfo): SessionSelection {
+  return { id: info.id, chat: info.chat === true, interface: sessionInterface(info) };
 }
 
 interface Props {
@@ -25,25 +36,39 @@ interface Props {
   onSettings(): void;
 }
 
+/** A session row, carrying whether it is the selected one. Selection has
+ * to live IN the row data: a virtualized list re-renders a row when its
+ * item changes, and nothing else — with the flag read from a closure the
+ * highlight only appeared once a press forced the row to redraw. */
+type SessionRow = SessionInfo & { active: boolean };
+
 export function SessionDrawer({ cfg, selected, onSelect, onSpawn, onSettings }: Props) {
   const sessions = useSessions(cfg);
   const kill = useMutation({ mutationFn: (id: string) => killSession(cfg, id) });
+  const rows: SessionRow[] = React.useMemo(
+    () => (sessions.data ?? []).map((s) => ({ ...s, active: s.id === selected })),
+    [sessions.data, selected],
+  );
 
-  const renderItem = ({ item }: { item: SessionInfo }) => {
+  const renderItem = ({ item }: { item: SessionRow }) => {
     const running = item.status.state === "running";
-    const active = item.id === selected;
+    const active = item.active;
     return (
       <Pressable
-        style={[styles.row, active && styles.rowActive]}
-        onPress={() => onSelect({ id: item.id, chat: item.chat === true })}
+        style={({ pressed }) => [
+          styles.row,
+          active && styles.rowActive,
+          pressed && !active && styles.rowPressed,
+        ]}
+        onPress={() => onSelect(selectionOf(item))}
         onLongPress={() => running && kill.mutate(item.id)}
       >
         <View style={[styles.dot, { backgroundColor: running ? "#3fb950" : "#8b949e" }]} />
         <View style={styles.rowBody}>
-          <Text style={styles.name} numberOfLines={1}>
+          <Text style={[styles.name, active && styles.nameActive]} numberOfLines={1}>
             {item.name}
           </Text>
-          <Text style={styles.dim} numberOfLines={1}>
+          <Text style={[styles.dim, active && styles.dimActive]} numberOfLines={1}>
             {item.cmd.join(" ")}
             {item.status.state === "exited" ? ` · exited(${item.status.code ?? "?"})` : ""}
           </Text>
@@ -59,8 +84,9 @@ export function SessionDrawer({ cfg, selected, onSelect, onSpawn, onSettings }: 
         <Text style={styles.title}>landline</Text>
       </View>
       <LegendList
-        data={sessions.data ?? []}
-        keyExtractor={(s: SessionInfo) => s.id}
+        data={rows}
+        extraData={selected}
+        keyExtractor={(s: SessionRow) => s.id}
         renderItem={renderItem}
         estimatedItemSize={54}
         recycleItems
@@ -110,10 +136,18 @@ const styles = StyleSheet.create({
     gap: 10,
     paddingHorizontal: 14,
     paddingVertical: 10,
-    marginHorizontal: 6,
-    borderRadius: 8,
+    marginHorizontal: 8,
+    marginVertical: 1,
+    borderRadius: 12,
+    borderCurve: "continuous",
   },
-  rowActive: { backgroundColor: "#141414" },
+  // Selected row, the way a native sidebar marks one: a filled, generously
+  // rounded capsule inset from the edges, with the text lifted to full
+  // strength rather than a different colour.
+  rowActive: { backgroundColor: "#1f1f1f" },
+  rowPressed: { backgroundColor: "#141414" },
+  nameActive: { color: "#ffffff", fontWeight: "600" },
+  dimActive: { color: "#a8b3bd" },
   rowBody: { flex: 1 },
   dot: { width: 8, height: 8, borderRadius: 4 },
   name: { color: "#c9d1d9", fontSize: 14, fontWeight: "500" },

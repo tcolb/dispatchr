@@ -64,12 +64,21 @@ rest of the connection. Open one connection per concern.
   "cwd": "/home/user/project",       // client cwd; workspace root
   "env": "gpu-box",                  // named environment spec, or "host"
   "image": "ubuntu:24.04",           // shorthand: per-session container
+  "interface": "chat",               // terminal | chat | hybrid (optional)
   "rows": 24, "cols": 80
 }
 ```
 
 Sessions are addressed by id (`s1`) or name; a name resolves to the running
 session bearing it in preference to exited ones.
+
+`interface` (feature `interface`) picks which projection the session
+presents, out of the set its harness declares it offers; omitted, it
+defaults to `terminal`, which every harness has. Asking for an interface a
+harness does not offer is an `error`, never a silent downgrade. A
+`terminal` spawn skips the chat mirror entirely: no transcript tailer runs
+and `SessionInfo.chat` is false, so chat attaches are refused. The choice
+is echoed on every `SessionInfo` as `interface`.
 
 ### Attached state (`mode: "frames"`)
 
@@ -138,8 +147,10 @@ fully replaces client state.
 action | action_result | event. Actions are raw harness tool calls
 classified through the session's harness descriptor (DESIGN.md § Harness
 adapters): `category` is the semantic class (command | file_edit |
-file_read | search | subagent | web | other), `title` a short human line,
-`target` the primary object (path, command, url, agent type), `call_id`
+file_read | search | subagent | web | other), `verb` what the action does as one word ("Run", "Edit", "Agent") and
+`title` what it acts on with no verb in it ("cargo test", "src/main.rs") —
+they are separate so clients can set them apart; `target` the primary
+object (path, command, url, agent type), `call_id`
 the harness id linking an `action_result` to its `action`; `text` keeps
 the raw input/output. Results also carry `ok` (false when the harness
 marked the call failed) and `truncated` (true when `text` was capped
@@ -151,8 +162,19 @@ the spawning `subagent` action; clients nest them under that chip.
 Harness lifecycle facts (e.g. context compaction) arrive as
 `kind: "event"` items with a `category` and `title`.
 
+An `action_result` is addressed to its action by `call_id`; clients should
+fold it into that action rather than showing it as its own entry. An
+asynchronous subagent stays unresolved (no result) from its spawn until
+its completion notification arrives — its launch acknowledgement is not a
+result and is never sent. A subagent that is stopped before it finishes
+gets a result too (`ok: false`): the harness drops its pending
+notification instead of delivering it, and the daemon reads that drop, so
+no action is left waiting on a message that will never come.
+
 While attached in chat mode the server also emits busy transitions
-derived from PTY output activity (feature `chat-status`) — this fires
+(feature `chat-status`), read from the harness's own on-screen working
+indicator where its descriptor declares one and from PTY output activity
+otherwise — this fires
 before any transcript write, so "working" can show from the moment the
 agent starts streaming:
 
@@ -167,8 +189,17 @@ other modes — chat input types into the same PTY the terminal views show.
 ```json
 → {"type": "input", "data": "aGVsbG8=", "seq": 42}  // base64 keyboard bytes
 → {"type": "resize", "rows": 50, "cols": 120}       // last writer wins
+→ {"type": "interrupt"}                             // stop the current turn
 → {"type": "detach"}                                // server closes gracefully
 ```
+
+`interrupt` (feature `interrupt`) stops what the harness is doing without
+killing the session: the daemon types whatever that harness's descriptor
+declares as its stop key (`[interrupt] keys`), because which key means
+"stop" belongs to the harness, not to every client. It applies only while
+the session is actually working — the same key usually means something
+else to an idle TUI — so an interrupt sent at rest is a no-op, not a
+keystroke. An `error` if the harness declares none.
 
 `seq` is an optional client-monotonic counter. Frames carry `ack`: the
 highest `seq` whose bytes had been written to the session PTY when the
@@ -202,8 +233,13 @@ orchestrators, dashboards, and frontend adapters:
 ```json
 {"id": "s1", "name": "fix-login", "cmd": ["claude"], "cwd": "/home/user/p",
  "environment": "container:ubuntu:24.04", "rows": 24, "cols": 80,
- "status": {"state": "running"}}          // or {"state": "exited", "code": 0}
+ "status": {"state": "running"},          // or {"state": "exited", "code": 0}
+ "chat": true, "interface": "hybrid"}     // chat attach available; both views
 ```
+
+`chat` says whether this session answers a `mode: "chat"` attach;
+`interface` says what clients should present — `terminal` or `chat` render
+that one view with no toggle, `hybrid` renders both.
 
 Only `detach` is valid from the client while watching.
 

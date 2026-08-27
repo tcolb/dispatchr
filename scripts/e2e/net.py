@@ -232,17 +232,31 @@ script = (
          "input": {"description": "scan", "subagent_type": "Explore", "prompt": "find it"}}]}}) + "' >> \"$TDIR/e2e.jsonl\"; sleep 1; "
     "echo '" + json.dumps({"type": "user", "isSidechain": True, "uuid": "u1", "parentUuid": None,
         "message": {"role": "user", "content": "find it"}}) + "' >> \"$TDIR/e2e.jsonl\"; sleep 1; "
-    "echo '" + json.dumps({"type": "summary", "summary": "compacted stuff", "leafUuid": "x"}) + "' >> \"$TDIR/e2e.jsonl\"; sleep 30"
+    "echo '" + json.dumps({"type": "summary", "summary": "compacted stuff", "leafUuid": "x"}) + "' >> \"$TDIR/e2e.jsonl\"; sleep 1; "
+    # An async subagent: spawn, launch ack (not a result), completion
+    # notification (a "user message" that is really the result).
+    "echo '" + json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "ag1", "name": "Agent",
+         "input": {"description": "spin", "subagent_type": "general-purpose", "prompt": "go"}}]}}) + "' >> \"$TDIR/e2e.jsonl\"; sleep 1; "
+    "echo '" + json.dumps({"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "ag1",
+         "content": [{"type": "text", "text": "Async agent launched successfully. agentId: z9"}]}]}}) + "' >> \"$TDIR/e2e.jsonl\"; sleep 1; "
+    "echo '" + json.dumps({"type": "user", "message": {"role": "user", "content":
+        "<task-notification>\n<task-id>z9</task-id>\n<tool-use-id>ag1</tool-use-id>\n"
+        "<status>completed</status>\n<summary>Agent \"spin\" finished</summary>\n"
+        "<result>SPUN</result>\n</task-notification>"}}) + "' >> \"$TDIR/e2e.jsonl\"; sleep 30"
 )
 (ctpl / "chatty.toml").write_text(
     "[chat]\nformat = \"claude\"\n[harness]\ncmd = [\"sh\", \"-c\", " + json.dumps(script) + "]\n"
 )
 s6 = conn()
 rpc(s6, {"type": "spawn", "spawn": {"name": "chatty", "template": "chatty", "params": {},
-        "cmd": None, "cwd": chat_cwd, "env": None, "image": None, "rows": 24, "cols": 80}})
+        "cmd": None, "cwd": chat_cwd, "env": None, "image": None,
+        "interface": "chat", "rows": 24, "cols": 80}})
 sp6 = next(lines(s6))
 assert sp6["type"] == "spawned", sp6
 assert sp6["info"]["chat"] is True, sp6["info"]
+assert sp6["info"]["interface"] == "chat", sp6["info"]
 s6.close()
 a6 = conn()
 rpc(a6, {"type": "attach", "session": "chatty", "mode": "chat"})
@@ -255,7 +269,7 @@ for msg in lines(a6, timeout=20):
         items.append(msg["item"])
     elif msg["type"] == "chat_status":
         statuses.append(msg["working"])
-    if len(items) >= 8:
+    if len(items) >= 10:
         break
 kinds = [(i["role"], i["kind"]) for i in items]
 assert ("user", "text") in kinds and ("assistant", "text") in kinds, kinds
@@ -264,7 +278,7 @@ assert ("tool", "action_result") in kinds, kinds
 action = next(i for i in items if i["kind"] == "action")
 assert action["tool"] == "Edit", action
 assert action["category"] == "file_edit", action
-assert action["title"] == "Edit /tmp/x.rs", action
+assert (action["verb"], action["title"]) == ("Edit", "/tmp/x.rs"), action
 assert action["target"] == "/tmp/x.rs", action
 assert action["call_id"] == "t1", action
 result = next(i for i in items if i["kind"] == "action_result")
@@ -274,10 +288,66 @@ side = next(i for i in items if i.get("parent_call_id"))
 assert side["parent_call_id"] == "task1", side
 event = next(i for i in items if i["kind"] == "event")
 assert event["category"] == "compaction", event
+# The async subagent: its launch ack never becomes an item, and the
+# completion notification lands as the spawn action's result.
+spawn_action = next(i for i in items if i.get("call_id") == "ag1" and i["kind"] == "action")
+assert spawn_action["category"] == "subagent", spawn_action
+assert not any(
+    i["kind"] == "action_result" and "agent launched" in i["text"] for i in items
+), [i["text"][:40] for i in items]
+assert not any("task-notification" in i["text"] for i in items), "notification leaked as text"
+done = next(i for i in items if i.get("call_id") == "ag1" and i["kind"] == "action_result")
+assert done["ok"] is True and done["text"] == "SPUN", done
 assert len(statuses) >= 1, statuses
 print("chat view ok:", kinds, "statuses:", statuses[:3])
+
+# 5d-bis. interrupt: the daemon types the harness's declared stop key, so
+# no client has to know it.
+ai = conn()
+rpc(ai, {"type": "attach", "session": "chatty", "mode": "frames"})
+next(lines(ai))
+rpc(ai, {"type": "interrupt"})
+refused = any(m["type"] == "error" for m in lines(ai, timeout=1))
+assert not refused, "interrupt refused"
+print("interrupt ok: harness stop key typed")
+ai.close()
 a6.close()
 s = conn(); rpc(s, {"type": "kill", "session": "chatty"}); next(lines(s)); s.close()
+
+# 5e. interface axis: the same chat-capable template spawned terminal-only
+# keeps its mirror shut (no chat attach), asking a mirror-less harness for
+# chat is an error rather than a silent downgrade, and hybrid is offered by
+# no harness today.
+s7 = conn()
+rpc(s7, {"type": "spawn", "spawn": {"name": "term-only", "template": "chatty", "params": {},
+        "cmd": None, "cwd": chat_cwd, "env": None, "image": None,
+        "interface": "terminal", "rows": 24, "cols": 80}})
+sp7 = next(lines(s7))
+assert sp7["type"] == "spawned", sp7
+assert sp7["info"]["interface"] == "terminal", sp7["info"]
+assert sp7["info"]["chat"] is False, sp7["info"]
+s7.close()
+a7 = conn()
+rpc(a7, {"type": "attach", "session": "term-only", "mode": "chat"})
+err = next(lines(a7))
+assert err["type"] == "error", err
+a7.close()
+s7 = conn()
+rpc(s7, {"type": "spawn", "spawn": {"name": "nope", "template": None, "params": {},
+        "cmd": ["sleep", "5"], "cwd": chat_cwd, "env": None, "image": None,
+        "interface": "chat", "rows": 24, "cols": 80}})
+err = next(lines(s7))
+assert err["type"] == "error" and "does not offer" in err["message"], err
+s7.close()
+s7 = conn()
+rpc(s7, {"type": "spawn", "spawn": {"name": "hy", "template": "chatty", "params": {},
+        "cmd": None, "cwd": chat_cwd, "env": None, "image": None,
+        "interface": "hybrid", "rows": 24, "cols": 80}})
+err = next(lines(s7))
+assert err["type"] == "error" and "hybrid" in err["message"], err
+s7.close()
+print("interface axis ok: terminal spawn has no chat view; chat needs a mirror; no hybrid")
+s = conn(); rpc(s, {"type": "kill", "session": "term-only"}); next(lines(s)); s.close()
 shutil.rmtree(chat_tdir, ignore_errors=True)
 shutil.rmtree(chat_cwd, ignore_errors=True)
 

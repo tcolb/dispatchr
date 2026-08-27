@@ -312,13 +312,41 @@ is guaranteed universal**:
   into the PTY; switching views is instant because nothing switches —
   both attach modes are live simultaneously.
 
-Templates/harnesses declare capability (`[chat] format = "claude"`);
-clients render the Terminal | Chat toggle only when the session has it.
+Harness descriptors declare which interfaces they offer
+(`interfaces = ["terminal", "chat"]`), and the interface is **chosen per
+spawn** (`interface` on the spawn request, echoed on `SessionInfo`),
+offered in the app's New Session form as a segmented control. Terminal is
+the default and the floor: every harness has one. Asking for an interface
+a harness does not offer is an error, not a silent downgrade.
+
+**No harness offers hybrid today**, Claude included. Running one process
+as two live projections is the most capable arrangement and the most
+expensive one: it costs a semantic mirror that has to be reverse-read out
+of the harness's own files, and every gap in that mirror is a lie about
+the session. A session is one thing or the other until the mirror is
+worth its keep. The projection code remains, and `hybrid` remains a valid
+interface value, for when a harness earns it.
+
 The daemon's chat log is the semantic sibling of the VT screen: same
 architecture (server-side state, snapshot on attach, deltas after,
-resync by snapshot), different state type. Spawn-time env sanitation is
-mandatory — inherited harness markers (e.g. nested-session flags) can
-silently disable the mirrors.
+resync by snapshot), different state type.
+
+**Spawn-time env sanitation** is mandatory and implemented
+(`environment::SCRUBBED_ENV`): the daemon is usually launched from inside
+an agent session, and harnesses read those inherited markers as "I am a
+nested child" — which silently disables transcript saving and with it the
+whole chat mirror. Every session launch strips them; explicit template
+env values are applied afterwards and still win.
+
+**Gesture precedence in the session view.** The drawer's swipe covers the
+whole screen (a card is pulled from anywhere, not just the edge), so any
+horizontally scrollable content inside a session — wide code blocks,
+tables, future carousels — has to claim the drag first or it can never be
+scrolled. The drawer publishes its pan gesture through
+`DrawerGestureContext`; the app's `HorizontalStrip` composes with it
+(`blocksExternalGesture`), so content wins inside its own bounds and the
+drawer still answers drags that start anywhere else. Anything scrollable
+sideways in the session view goes through that component.
 
 ### Harness adapters
 
@@ -339,13 +367,16 @@ The chat mirror is split by what actually varies per harness:
 
   [[action]]
   tool = "Edit"
-  category = "file_edit"          # command | file_edit | file_read |
-  title = "Edit {input.file_path}" #   search | subagent | web | other
+  category = "file_edit"        # command | file_edit | file_read |
+  verb = "Edit"                 #   search | subagent | web | other
+  title = "{input.file_path}"   # the subject, never the verb
   target = "input.file_path"
   ```
 
   `title` supports `{input.<dotted.path>[:maxlen]}` substitution from the
-  tool's input object. Built-in descriptors (claude, pi) ship compiled
+  tool's input object, and holds the subject only — the `verb` is a
+  separate field so a client can style the two differently (a quiet tag
+  plus the literal it acts on, set in mono where the literal is code). Built-in descriptors (claude, pi) ship compiled
   in; `~/.config/landline/harnesses/<name>.toml` adds a new harness or
   shadows a built-in without touching Rust. Unmatched tools degrade to
   `category = "other"` with the tool name as title — never dropped.
@@ -377,8 +408,32 @@ implemented and validated against real files.
    supplement with a PTY-activity busy signal no transcript provides.
 3. Shipped: `parent_call_id` subagent nesting (Claude sidechains bound
    by Task prompt + uuid chain); compaction event items; `chat_status`
-   busy transitions from PTY output activity.
-4. Reserved: `chat_update` response type for streaming item mutation
+   busy transitions. Busy is read from the harness's OWN working
+   indicator — the descriptor's `[busy] screen` string, matched against
+   the rendered VT grid — because it appears exactly at turn start and
+   vanishes at turn end. PTY output activity is the fallback and a poor
+   one: it fires on the echo of the user's own keystrokes (so the
+   indicator beats their message onto the screen) and lingers through the
+   repaints that follow an answer. Asynchronous subagents keep their
+   action unresolved from spawn until the completion notification the
+   harness delivers disguised as a user message, which is re-attached to
+   the spawning action as its result — and if the agent is stopped early,
+   the harness *removes* that notification from its queue instead of
+   delivering it, which the tailer reads as the (failed) result. A chip
+   that spins forever is the worst possible lie about a session, so every
+   path that ends an action has to be read, not just the happy one.
+4. Shipped: subagents are followed through their OWN transcripts, and
+   collapse to a single row. A spawn is one chip carrying its state and a
+   step count; the agent's activity opens in a tray. Harnesses show
+   subagents this way for a reason — a second agent's tool calls
+   interleaved into the main feed read as the main agent's own work.
+   The harness gives each one a session file plus a sidecar meta file naming
+   the spawning call (`toolUseId`), so nested activity is read from the
+   subagent's log and attributed structurally rather than inferred from
+   the parent stream. `chat_status.queued` reports the harness's real
+   queue depth, so a message typed mid-turn is labelled queued instead of
+   guessed at from how busy the session looks.
+5. Reserved: `chat_update` response type for streaming item mutation
    (chat-native sessions); event items for model change; content parts
    (images).
 

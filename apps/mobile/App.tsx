@@ -16,7 +16,7 @@ import { kbc } from "./src/kb-native";
 import { useScreenRadius } from "./src/screen-radius";
 import { ConnectScreen } from "./src/screens/ConnectScreen";
 import { useSelection } from "./src/selection";
-import { SessionDrawer } from "./src/screens/SessionDrawer";
+import { SessionDrawer, selectionOf } from "./src/screens/SessionDrawer";
 import { SessionHost } from "./src/screens/SessionHost";
 import { SessionsScreen } from "./src/screens/SessionsScreen";
 import { SettingsScreen } from "./src/screens/SettingsScreen";
@@ -237,9 +237,7 @@ export default function App() {
                       {...props}
                       cfg={config}
                       onSpawned={(info) => {
-                        useSelection
-                          .getState()
-                          .setSelection({ id: info.id, chat: info.chat === true });
+                        useSelection.getState().setSelection(selectionOf(info));
                         props.navigation.goBack();
                       }}
                     />
